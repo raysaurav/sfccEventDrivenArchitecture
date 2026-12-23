@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -12,8 +11,6 @@ import (
 	"time"
 )
 
-const maxBody = 256 * 1024
-
 type Event struct {
 	EventType string          `json:"eventType"`
 	Timestamp string          `json:"timestamp"`
@@ -21,69 +18,72 @@ type Event struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
+func sfccHeaders(h http.Header) map[string][]string {
+	out := map[string][]string{}
+	for name, values := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-sf-cc-") {
+			out[strings.ToLower(name)] = append([]string(nil), values...)
+		}
+	}
+	return out
+}
+func respond(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
 func handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "sfcc-event-receiver"})
-	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("POST /api/events", func(w http.ResponseWriter, r *http.Request) {
 		secret := os.Getenv("WEBHOOK_TOKEN")
 		if secret == "" {
-			http.Error(w, "receiver not configured", http.StatusServiceUnavailable)
+			http.Error(w, "not configured", 503)
 			return
 		}
-		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Bearer ") || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(secret)) != 1 {
+			http.Error(w, "unauthorized", 401)
 			return
 		}
-		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/json") {
-			http.Error(w, "content type must be application/json", http.StatusUnsupportedMediaType)
+		if !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+			http.Error(w, "JSON required", 415)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w, "body too large or unreadable", http.StatusRequestEntityTooLarge)
+			http.Error(w, "invalid body or too large", 413)
 			return
 		}
 		if !json.Valid(body) {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			http.Error(w, "invalid JSON", 400)
 			return
 		}
-		var event Event
-		if err := json.Unmarshal(body, &event); err != nil {
-			http.Error(w, "invalid event", http.StatusBadRequest)
+		var e Event
+		if err := json.Unmarshal(body, &e); err != nil {
+			http.Error(w, "invalid event", 400)
 			return
 		}
 		eventID := r.Header.Get("x-sf-cc-event-id")
-		if event.EventType == "" && eventID == "" {
-			http.Error(w, "missing event type", http.StatusBadRequest)
+		if e.EventType == "" && eventID == "" {
+			http.Error(w, "missing event type", 400)
 			return
 		}
-		// POC: log raw JSON. Do not log secrets, authorization headers, or PII in production.
-		log.Printf("sfcc_event received_at=%s event_header=%q event_type=%q tenant=%q body=%s", time.Now().UTC().Format(time.RFC3339), eventID, event.EventType, event.TenantID, string(body))
-		writeJSON(w, http.StatusOK, map[string]string{"status": "received", "eventType": firstNonEmpty(event.EventType, eventID)})
+		// POC: the payload may contain PII. Redact before using with real shopper/order events.
+		headersJSON, _ := json.Marshal(sfccHeaders(r.Header))
+		log.Printf("sfcc_event received_at=%s event_type=%q tenant=%q headers=%s body=%s", time.Now().UTC().Format(time.RFC3339), e.EventType, e.TenantID, headersJSON, body)
+		if e.EventType == "" {
+			e.EventType = eventID
+		}
+		respond(w, 200, map[string]string{"status": "received", "eventType": e.EventType})
 	})
 	return mux
-}
-
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
-}
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
 }
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3000"
 	}
-	log.Printf("listening on :%s", port)
-	log.Fatal(http.ListenAndServe(fmt.Sprintf(":%s", port), handler()))
+	log.Fatal(http.ListenAndServe(":"+port, handler()))
 }
